@@ -93,6 +93,16 @@ TOOLS = [
         content="string",
     ),
 ]
+HTTP = tool(
+    "http",
+    "Call an MCP server that this task exposes. Only URLs under the task's "
+    "mcp_servers may be used; this is the protocol's sanctioned channel and it "
+    "is the only way to reach a held-out MCP service.",
+    url="Absolute URL beginning with one of the task's MCP server URLs.",
+    method="HTTP method, defaults to POST.",
+    body="Request body as UTF-8 text; omit or leave empty for none.",
+)
+
 READ_ONLY = TOOLS[:2]
 
 
@@ -160,6 +170,16 @@ async def run_tool(
         elif name == "write_file":
             size = await session.write_file(args["path"], args["content"])
             out = f"wrote {size} bytes to {args['path']}"
+        elif name == "http":
+            reply = await session.http(
+                args["url"],
+                method=args.get("method") or "POST",
+                body=(args.get("body") or "").encode(),
+            )
+            body = reply["body"]
+            if isinstance(body, (bytes, bytearray)):
+                body = bytes(body).decode("utf-8", "replace")
+            out = clip(f"status {reply['status']}\n{body}")
         else:
             out = f"error: there is no tool named {name}"
     except (taskbridge.TaskError, KeyError, ValueError) as exc:
@@ -203,7 +223,7 @@ async def recover(
     if left is not None and left > until:
         wait = min(wait, left - until)
     await telemetry(session, "retry", phase=phase, wait=wait, status=status)
-    await session.log(f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s")
+    await session.log(f"model call failed ({short_error(exc)}); again in {wait:.0f} s")
     await asyncio.sleep(wait)
     return True
 
@@ -255,11 +275,15 @@ async def agent(
         if wrap_up and messages[-1:] != [WRAP_UP]:
             messages.append(dict(WRAP_UP))
         if left is None:
-            timeout = None
+            # No deadline from the evaluator: still bound this call so a stream
+            # that never ends cannot hang the loop.
+            timeout = until if until and until > 0 else None
         elif wrap_up:
-            timeout = min(WRAP_UP_SEC, left)
+            # Past the deadline time_left() goes negative; a negative timeout
+            # makes wait_for fire instantly and throws away the answer.
+            timeout = max(0.5, min(WRAP_UP_SEC, left))
         else:
-            timeout = left - until
+            timeout = max(0.5, left - until)
         try:
             reply = await asyncio.wait_for(
                 client.chat.completions.create(
@@ -284,8 +308,21 @@ async def agent(
         except openai.APIError as exc:
             if await recover(session, messages, exc, waits, until, phase):
                 continue
-            await telemetry(session, "phase_end", phase=phase, reason="api_error", error=str(exc)[:200])
+            await telemetry(session, "phase_end", phase=phase, reason="api_error", error=short_error(exc))
             raise
+        # Gateways can return an empty choices list on a filtered or
+        # half-successful response; indexing it blindly kills the whole task.
+        if not getattr(reply, "choices", None):
+            await telemetry(session, "empty_choices", phase=phase)
+            wait = next(waits, None)
+            if wait is None:
+                await telemetry(
+                    session, "phase_end", phase=phase, reason="empty_choices",
+                )
+                return head
+            await telemetry(session, "retry", phase=phase, wait=wait, status=None)
+            await asyncio.sleep(wait)
+            continue
         waits = iter(RETRY_WAITS)
         if reply.usage:
             details = getattr(reply.usage, "prompt_tokens_details", None)
@@ -401,8 +438,13 @@ async def solve(session: taskbridge.Session) -> str:
     )
     await session.log(f"plan: {plan[:1000]}")
 
+    # MCP servers are only reachable through the protocol's http call. Expose
+    # that tool only when the task actually declares one, so tasks without MCP
+    # are not given an extra lever.
+    mcp_servers = getattr(session, "mcp_servers", None) or []
+    tools = TOOLS + ([HTTP] if mcp_servers else [])
     work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
-    summary = await agent(session, work, TOOLS, until(CHECK_SHARE), "work", final=True)
+    summary = await agent(session, work, tools, until(CHECK_SHARE), "work", final=True)
 
     for round_no in range(MAX_FIX_ROUNDS):
         if not time_for(until(CHECK_SHARE / 2)):
@@ -433,7 +475,7 @@ async def solve(session: taskbridge.Session) -> str:
         })
         summary = (
             await agent(
-                session, work, TOOLS, WRAP_UP_SEC, f"fix_{round_no + 1}", final=True
+                session, work, tools, WRAP_UP_SEC, f"fix_{round_no + 1}", final=True
             )
             or summary
         )
