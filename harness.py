@@ -365,10 +365,18 @@ them. When you are done, reply without calling a tool: a short summary of each d
 results with units."""
 
 VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
-engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check \
-it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed from source \
-files with explicit unit conversions. Do not create or change any file. If everything holds, reply with the single \
-word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix."""
+engineer's summary of what was delivered.
+
+Work in two steps. First, turn the task statement into a numbered list of acceptance checks: every deliverable path, \
+every required section, field or drawing element, every numeric value the task asks for, and every stated hard \
+constraint (units, format, cited code limits, sign conventions, tolerances). Second, open each deliverable with your \
+tools (bash starts in {workdir}) and judge every check PASS or FAIL against what you actually found in the files. \
+Recompute the numeric values from the source files with explicit unit conversions instead of trusting the summary.
+
+Hard constraints are all-or-nothing: one unmet hard constraint still sinks the task, so never wave through a check \
+you did not verify, and never mark PASS on a value you only saw in the summary. Do not create or change any file. If \
+every check passes, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the \
+failed checks only, each specific enough to fix, quoting the file and value that failed."""
 
 
 async def solve(session: taskbridge.Session) -> str:
