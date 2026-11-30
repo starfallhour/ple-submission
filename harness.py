@@ -117,22 +117,28 @@ def clip(text: str) -> str:
 
 
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not CACHE_MARK:
+    """Marks only the system prompt as cacheable.
+
+    Cache prefixes grow from the front, so the system prompt is the part worth
+    caching. Marking the tail as well used to convert a trailing tool message
+    into a text block, which several OpenAI-compatible gateways reject with 400
+    while never actually caching anything.
+    """
+    if not CACHE_MARK or not messages:
+        return messages
+    head = messages[0]
+    content = head.get("content")
+    if head.get("role") != "system" or not isinstance(content, str) or not content:
         return messages
     out = list(messages)
-    for i in {0, len(out) - 1}:
-        m, content = out[i], out[i].get("content")
-        if isinstance(content, str) and content:
-            out[i] = {
-                **m,
-                "content": [{
-                    "type": "text",
-                    "text": content,
-                    "cache_control": {"type": "ephemeral"},
-                }],
-            }
-        else:
-            out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+    out[0] = {
+        **head,
+        "content": [{
+            "type": "text",
+            "text": content,
+            "cache_control": {"type": "ephemeral"},
+        }],
+    }
     return out
 
 
@@ -220,8 +226,10 @@ async def recover(
     ):
         return False
     left = session.time_left()
-    if left is not None and left > until:
-        wait = min(wait, left - until)
+    if left is not None:
+        # Clamp in wrap-up too: an unclamped 120 s backoff can consume the whole
+        # remaining budget right when the answer is due.
+        wait = min(wait, max(0.5, left - until))
     await telemetry(session, "retry", phase=phase, wait=wait, status=status)
     await session.log(f"model call failed ({short_error(exc)}); again in {wait:.0f} s")
     await asyncio.sleep(wait)
