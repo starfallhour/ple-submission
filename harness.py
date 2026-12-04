@@ -38,6 +38,7 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
 )
 
 WRAP_UP_SEC = int(os.environ.get("WRAP_UP_SEC", "240"))
+DEFAULT_BUDGET_SEC = int(os.environ.get("PLE_DEFAULT_BUDGET_SEC", str(6 * 3600)))
 WRAP_UP: dict[str, str] = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
@@ -114,6 +115,16 @@ def clip(text: str) -> str:
         f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut"
         f" ...]\n{text[-half:]}"
     )
+
+
+def short_error(exc: Exception) -> str:
+    """Compact, credential-safe summary of an API exception for logs."""
+    status = getattr(exc, "status_code", None)
+    message = " ".join(str(exc).split())[:160]
+    head = f"{type(exc).__name__}"
+    if status is not None:
+        head += f" {status}"
+    return f"{head}: {message}" if message else head
 
 
 def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -426,6 +437,12 @@ failed checks only, each specific enough to fix, quoting the file and value that
 
 async def solve(session: taskbridge.Session) -> str:
     total = session.time_left()
+    if total is None:
+        # A missing/!malformed `limits` frame would leave every phase unbounded.
+        total = float(DEFAULT_BUDGET_SEC)
+    cap = int(os.environ.get("PLE_MAX_BUDGET_SEC", "0") or 0)
+    if cap > 0 and total > cap:
+        total = float(cap)
 
     def until(share: float) -> float:
         return 0 if total is None else total * share
